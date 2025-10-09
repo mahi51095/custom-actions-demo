@@ -1,0 +1,232 @@
+# .github/workflows/secure-ci-cd.yml
+name: Secure CI/CD - NodeJS -> ECS
+
+# Only run CI on PRs and pushes to protected branches
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+      - release/*
+
+# Prevent concurrent deploys to same environment
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Minimal default permissions; jobs will request more granular perms as needed
+permissions:
+  contents: read        # reading repo (checkout)
+  id-token: write       # allow OIDC for cloud auth (only when job needs it)
+  pull-requests: write  # updating PR status if needed
+
+env:
+  IMAGE_NAME: myorg/myservice
+  AWS_REGION: ap-south-1
+  ECR_ACCOUNT_ID: 123456789012
+
+jobs:
+
+  # 1. CI: checkout, install, lint, unit tests
+  ci:
+    name: CI — lint & unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # full history for SCA / blame if needed
+
+      - name: Use Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test -- --ci --reporter=dot
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: test-results/
+
+  # 2. SAST (CodeQL) — Static analysis
+  sast:
+    name: SAST — CodeQL analysis
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v2
+        with:
+          languages: javascript
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v2
+
+      - name: Run CodeQL analysis
+        uses: github/codeql-action/analyze@v2
+
+  # 3. Secret & repo scanning
+  secret-scan:
+    name: Secret & Repo Scans
+    needs: [ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code (sparse)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run gitleaks (secret scanning)
+        uses: zricethezav/gitleaks-action@v1
+        with:
+          args: --verbose
+
+      - name: NPM Audit (dependency vulnerabilities)
+        run: npm ci && npm audit --json > npm-audit.json || true
+
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit
+          path: npm-audit.json
+
+  # 4. Build image, scan, sign, and push to ECR using OIDC (no static AWS keys)
+  build-and-push:
+    name: Build → Scan → Sign → Push
+    needs: [sast, secret-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write        # required for OIDC auth to AWS
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to Amazon ECR using OIDC
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ECR_ACCOUNT_ID }}:role/github-oidc-deploy-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set image tag
+        run: |
+          echo "IMAGE_TAG=$(date +%Y%m%d%H%M%S)-${GITHUB_SHA::8}" >> $GITHUB_ENV
+
+      - name: Build Docker image
+        run: |
+          docker build -t $IMAGE_NAME:$IMAGE_TAG .
+          docker tag $IMAGE_NAME:$IMAGE_TAG $ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG
+
+      - name: Authenticate Docker to ECR
+        run: aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.12.0
+        with:
+          image-ref: $ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG
+          format: 'table'
+          exit-code: '1'    # fail the job on high/critical by policy; tune per org
+
+      - name: Install cosign (sigstore)
+        run: |
+          curl -LO https://github.com/sigstore/cosign/releases/download/v2.2.0/cosign-linux-amd64
+          sudo install cosign-linux-amd64 /usr/local/bin/cosign
+
+      - name: Sign image with cosign (KMS-backed key)
+        env:
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          # Example: cosign sign --kms <kms-uri> <image>
+          # We show using an env secret to unlock a KMS-protected key (adapt to your key management)
+          cosign sign --key ${ { secrets.COSIGN_KMS_URI } } $ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG
+
+      - name: Push to ECR
+        run: |
+          docker push $ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG
+
+      - name: Create image metadata artifact
+        run: echo "image=$ECR_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG" > image.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-metadata
+          path: image.txt
+
+  # 5. Deploy to staging automatically (uses image artifact)
+  deploy-staging:
+    name: Deploy → Staging (automated)
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    steps:
+      - name: Download image metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: image-metadata
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ECR_ACCOUNT_ID }}:role/github-oidc-deploy-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update ECS service with new image (staging)
+        run: |
+          IMAGE=$(cat image.txt | cut -d'=' -f2)
+          aws ecs update-service --cluster myapp-staging --service myapp-staging-service --force-new-deployment
+
+  # 6. Deploy to production — gated by environment protection (manual approval)
+  deploy-production:
+    name: Deploy → Production (manual-gated)
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://myapp.company.com
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    steps:
+      - name: Download image metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: image-metadata
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ECR_ACCOUNT_ID }}:role/github-oidc-deploy-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Manual approval (GitHub environment protection handles reviewers)
+        run: echo "This job is gated by the 'production' environment protection (requires approval)."
+
+      - name: Update ECS service with new image (production)
+        run: |
+          IMAGE=$(cat image.txt | cut -d'=' -f2)
+          aws ecs update-service --cluster myapp-prod --service myapp-prod-service --force-new-deployment
